@@ -1,21 +1,17 @@
 """Bounded store for assembled result lists.
 
-The store is keyed by an opaque string the caller builds.  When the store is
-full one resident is dropped so a burst of distinct conditions cannot grow it
-without bound; picking the victim at random keeps admission unbiased when the
-popularity of conditions shifts, which is the common shape of an 光线追踪批次
-load.
-
-Values are handed back exactly as they were stored.
+The store is keyed by an opaque value the caller builds.  When the store is at
+capacity the least recently used resident is dropped, so a burst of distinct
+conditions cannot grow it without bound and a replay of the same conditions
+evicts exactly the same victims every time.  Values are handed back exactly as
+they were stored, so a cache hit and a cold recomputation always agree.
 """
 
 from __future__ import annotations
 
-import random
-
 
 class Cache:
-    """A small key/value store with bounded resident count."""
+    """A small key/value store with bounded resident count (LRU)."""
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
@@ -26,18 +22,23 @@ class Cache:
     def get(self, key):
         if key in self._data:
             self.hits += 1
+            self._data[key] = self._data.pop(key)  # refresh recency
             return self._data[key]
         self.misses += 1
         return None
 
     def put(self, key, value):
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if self.capacity <= 0:
+            # No resident space: answer the caller, retain nothing.
+            return
+        if key in self._data:
+            self._data.pop(key)
+        elif len(self._data) >= self.capacity:
+            self._data.pop(next(iter(self._data)))
         self._data[key] = value
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data)

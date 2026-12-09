@@ -7,6 +7,10 @@ run summary.
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
 busy hour.
+
+A rejected condition is answered with ``{"ok": False, "reason": ...}`` and
+leaves the counters, cache, index and payload untouched, so a probe that pokes
+at the search entry point cannot move the run summary.
 """
 
 from __future__ import annotations
@@ -41,8 +45,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -52,6 +56,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def search(state, spec):
     """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
