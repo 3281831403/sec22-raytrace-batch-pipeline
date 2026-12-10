@@ -1,34 +1,42 @@
 """Condition validation and hit assembly.
 
-A condition is ``{"pass", "min_tier", "limit"}``.  Validation is kept
-shallow on purpose: the caller is the search entry point, the segments are
-already typed there, and a deep check would duplicate the work.  What validation
-does guarantee is that a condition reaching :func:`run` carries a 通道, a
-tier name and an integer limit.
+A condition is ``{"pass", "min_tier", "limit"}`` with exactly those three
+fields.  Validation is strict: a malformed 通道, an unknown tier, a non
+integer or out of range limit, a missing or surplus field, or a condition that
+is not a dict at all is refused with ``{"ok": False, "reason": ...}`` and never
+touches the meter, the cache or the run counters.
 
-Assembly walks the payload list, keeps the records whose 通道 matches,
-orders the result newest first and trims to the limit before the tier floor
-is applied, so a floor never has to look at more entries than the caller asked
-for.
+Assembly reads the per-通道 posting list, which is already ordered newest
+first.  Records below the tier floor are skipped and the walk stops once
+``limit`` hits are assembled, so the floor narrows the result before trimming
+rather than after.  One unit is charged per posting entry examined on a cache
+miss; a cache hit is free.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
 LEVELS = ("draft", "preview", "final", "production")
+RANK = {name: position for position, name in enumerate(LEVELS)}
 LIMIT_MAX = 50
+_SPEC_FIELDS = frozenset(("pass", "min_tier", "limit"))
+_KEY = re.compile(r"[a-z][a-z0-9_]{2,24}\Z")
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a condition."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
+    if set(spec) != _SPEC_FIELDS:
+        return False, "bad_fields"
     key = spec.get("pass")
-    if not isinstance(key, str) or not key:
+    if not isinstance(key, str) or not _KEY.match(key):
         return False, "bad_pass"
     tier = spec.get("min_tier")
-    if not isinstance(tier, str):
+    if not isinstance(tier, str) or tier not in RANK:
         return False, "bad_tier"
     limit = spec.get("limit")
     if isinstance(limit, bool) or not isinstance(limit, int):
@@ -45,8 +53,6 @@ def _hit(record):
         "pass": record["pass"],
         "tier": record["tier"],
         "tile": record["tile"],
-        "samples": record["samples"],
-        "note": record["note"],
     }
 
 
@@ -55,16 +61,22 @@ def run(index, cache, spec, meter=None):
     meter = meter if meter is not None else Meter()
     key = spec["pass"]
     limit = spec["limit"]
-    floor = spec["min_tier"]
-    cache_key = (key, limit)
-    hits = cache.get(cache_key)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            if record["pass"] == key:
-                hits.append(_hit(record))
-        cache.put(cache_key, hits)
-    hits.sort(key=lambda item: (-item["ts"], item["id"]))
-    del hits[limit:]
-    return [item for item in hits if item["tier"] >= floor]
+    floor = RANK[spec["min_tier"]]
+    cache_key = (key, spec["min_tier"], limit)
+
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    records = index["records"]
+    hits = []
+    for record_id in index["postings"].get(key, ()):
+        meter.charge(1)
+        record = records[record_id]
+        if index["ranks"][record_id] < floor:
+            continue
+        hits.append(_hit(record))
+        if len(hits) == limit:
+            break
+    cache.put(cache_key, hits)
+    return hits
